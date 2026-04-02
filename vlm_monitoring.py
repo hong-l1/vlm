@@ -77,6 +77,7 @@ class QwenVLMAnalyzer:
         max_new_tokens: int = 160,
         trust_remote_code: bool = True,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        verbose: bool = False,
     ) -> None:
         self.model_name = model_name
         self.device_map = device_map
@@ -84,11 +85,16 @@ class QwenVLMAnalyzer:
         self.max_new_tokens = max_new_tokens
         self.trust_remote_code = trust_remote_code
         self.system_prompt = system_prompt
+        self.verbose = verbose
         self._lock = threading.Lock()
         self._processor = None
         self._model = None
         self._torch = None
         self._pil_image = None
+
+    def _log(self, message: str) -> None:
+        if self.verbose:
+            print(f"[VLM] {message}", flush=True)
 
     def _resolve_dtype(self, torch_module):
         if self.torch_dtype == "auto":
@@ -114,16 +120,19 @@ class QwenVLMAnalyzer:
                 from transformers import AutoModelForVision2Seq as ModelClass
 
             dtype = self._resolve_dtype(torch)
+            self._log(f"Loading processor from '{self.model_name}'")
             self._processor = AutoProcessor.from_pretrained(
                 self.model_name,
                 trust_remote_code=self.trust_remote_code,
             )
+            self._log(f"Loading model from '{self.model_name}'")
             self._model = ModelClass.from_pretrained(
                 self.model_name,
                 torch_dtype=dtype,
                 device_map=self.device_map,
                 trust_remote_code=self.trust_remote_code,
             )
+            self._log("Model and processor loaded")
             self._torch = torch
             self._pil_image = Image
 
@@ -154,7 +163,9 @@ class QwenVLMAnalyzer:
     def analyze(self, image_path: str | Path, prompt: str) -> str:
         """Run a single-image VLM analysis and return the generated text."""
         image_path = Path(image_path)
+        self._log(f"Preparing inputs for '{image_path}'")
         inputs = self._prepare_inputs(image_path, prompt)
+        self._log("Generating response")
         generated_ids = self._model.generate(
             **inputs,
             max_new_tokens=self.max_new_tokens,
@@ -167,6 +178,7 @@ class QwenVLMAnalyzer:
             skip_special_tokens=True,
             clean_up_tokenization_spaces=False,
         )
+        self._log("Generation complete")
         return decoded[0].strip()
 
 

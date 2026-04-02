@@ -1,10 +1,20 @@
-from ultralytics import YOLO
+import sys
 import cv2
 import numpy as np
 import time
 import math
 import os
+import json
 from pathlib import Path
+SCRIPT_DIR = Path(__file__).resolve().parent
+LOCAL_ULTRALYTICS_INIT = SCRIPT_DIR / "ultralytics" / "__init__.py"
+if not LOCAL_ULTRALYTICS_INIT.exists():
+    sys.path = [p for p in sys.path if Path(p or ".").resolve() != SCRIPT_DIR]
+
+from ultralytics import YOLO
+
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 from vlm_monitoring import AsyncVLMAlertAnalyzer
 
@@ -21,12 +31,14 @@ VEHICLE_CLASSES = [1, 2, 3, 5, 7]
 OUTPUT_DIR = Path("runs")
 OUTPUT_VIDEO_PATH = OUTPUT_DIR / "monitor_output_saved.mp4"
 ENABLE_VLM = os.getenv("ENABLE_VLM", "0") == "1"
+HEADLESS = os.getenv("HEADLESS", "0") == "1"
 VLM_MODEL = os.getenv("MONITOR_VLM_MODEL", "Qwen/Qwen2.5-VL-3B-Instruct")
 VLM_OUTPUT_DIR = OUTPUT_DIR / "vlm"
 VLM_COOLDOWN_SECONDS = float(os.getenv("MONITOR_VLM_COOLDOWN_SECONDS", "15"))
 VLM_MAX_NEW_TOKENS = int(os.getenv("MONITOR_VLM_MAX_NEW_TOKENS", "160"))
 VLM_DEVICE_MAP = os.getenv("MONITOR_VLM_DEVICE_MAP", "auto")
 VLM_TORCH_DTYPE = os.getenv("MONITOR_VLM_TORCH_DTYPE", "auto")
+ROI_JSON = os.getenv("ROI_POINTS", "")
 
 
 def draw_roi(event, x, y, flags, param):
@@ -38,8 +50,36 @@ def draw_roi(event, x, y, flags, param):
         ROI.clear()
 
 
-cv2.namedWindow("frame")
-cv2.setMouseCallback("frame", draw_roi)
+if not HEADLESS:
+    cv2.namedWindow("frame")
+    cv2.setMouseCallback("frame", draw_roi)
+
+
+def parse_roi_from_env():
+    if not ROI_JSON:
+        return []
+
+    try:
+        parsed = json.loads(ROI_JSON)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            "ROI_POINTS must be valid JSON, for example [[100, 100], [500, 100], [500, 400], [100, 400]]."
+        ) from exc
+
+    if not isinstance(parsed, list):
+        raise ValueError("ROI_POINTS must decode to a list of [x, y] points.")
+
+    points = []
+    for item in parsed:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError("Each ROI point must be a two-item list like [x, y].")
+        points.append((int(item[0]), int(item[1])))
+    return points
+
+
+def default_full_frame_roi(frame):
+    h, w = frame.shape[:2]
+    return [(0, 0), (w - 1, 0), (w - 1, h - 1), (0, h - 1)]
 
 
 def in_roi(point):
@@ -115,6 +155,11 @@ def draw_multiline_panel(frame, title, lines, x=20, y=80):
         baseline_y += line_height + line_gap
 
 
+def draw_roi_overlay(frame):
+    if len(ROI) > 1:
+        cv2.polylines(frame, [np.array(ROI, np.int32)], True, (255, 255, 0), 2)
+
+
 person_time = {}
 car_positions = {}
 car_present = False
@@ -141,37 +186,41 @@ vlm_monitor = AsyncVLMAlertAnalyzer(
 
 
 ret, first_frame = cap.read()
+ROI = parse_roi_from_env()
 if ret:
-    while True:
-        temp_frame = first_frame.copy()
-        if len(ROI) > 1:
-            cv2.polylines(temp_frame, [np.array(ROI, np.int32)], True, (255, 255, 0), 2)
-        cv2.putText(
-            temp_frame,
-            "Draw ROI with left mouse clicks, right click to clear",
-            (10, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (0, 255, 0),
-            2,
-        )
-        cv2.putText(
-            temp_frame,
-            "Press SPACE to start detection",
-            (10, 60),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (0, 255, 0),
-            2,
-        )
-        cv2.imshow("frame", temp_frame)
-        key = cv2.waitKey(1)
-        if key == 32:
-            break
-        if key == 27:
-            cap.release()
-            cv2.destroyAllWindows()
-            raise SystemExit
+    if HEADLESS:
+        if len(ROI) < 3:
+            ROI = default_full_frame_roi(first_frame)
+    else:
+        while True:
+            temp_frame = first_frame.copy()
+            draw_roi_overlay(temp_frame)
+            cv2.putText(
+                temp_frame,
+                "Draw ROI with left mouse clicks, right click to clear",
+                (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 255, 0),
+                2,
+            )
+            cv2.putText(
+                temp_frame,
+                "Press SPACE to start detection",
+                (10, 60),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 255, 0),
+                2,
+            )
+            cv2.imshow("frame", temp_frame)
+            key = cv2.waitKey(1)
+            if key == 32:
+                break
+            if key == 27:
+                cap.release()
+                cv2.destroyAllWindows()
+                raise SystemExit
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 fps = cap.get(cv2.CAP_PROP_FPS)
@@ -337,15 +386,19 @@ while True:
             },
         )
         draw_multiline_panel(frame, "VLM Summary", vlm_monitor.latest_overlay_lines())
+    draw_roi_overlay(frame)
 
-    cv2.imshow("frame", frame)
+    if not HEADLESS:
+        cv2.imshow("frame", frame)
     video_writer.write(frame)
 
-    key = cv2.waitKey(1)
-    if key == 27:
-        break
+    if not HEADLESS:
+        key = cv2.waitKey(1)
+        if key == 27:
+            break
 
 cap.release()
 video_writer.release()
 vlm_monitor.shutdown(wait=False)
-cv2.destroyAllWindows()
+if not HEADLESS:
+    cv2.destroyAllWindows()
